@@ -1,0 +1,4 @@
+country,name,address,sector_product_type,facility_type_processing_type,number_of_workers,parent_company
+Viet Nam,"Thanh Cong Textile  Co., Ltd","36 Tay Thanh Street, Tan Phu District, Ho Chi Minh City, Vietnam",Apparel,"Cut & Sew, Knitting","1,200",Thanh Cong Group
+Bangladesh,"ABC Garments Ltd. ","PO Box 41, Dhaka",Garments,Final Product Assembly,500+,
+U.S.A.,"Acme Mills","1200 Mill Road, Greenville, SC 29601",Textiles,Textile or Material Production,340,Acme Holdings
