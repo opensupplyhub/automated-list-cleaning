@@ -1,0 +1,16 @@
+# Deploy configuration for the auto-lists stack. Only the `lists` config env is
+# kept here; the deploy role, account and region are supplied by the deployer.
+#
+# PromptFile and PromptVersion have no defaults in the template by design: a
+# deploy must name the prompt it is shipping. Effort and BatchSize are named
+# at the values the prompt was measured with, because on an existing stack
+# `sam deploy` keeps the previous value of any parameter it is not given.
+version = 0.1
+
+[lists.deploy.parameters]
+stack_name = "auto-lists"
+parameter_overrides = "PromptFile=list_cleaning_03_excluding_unsupported_errors.md PromptVersion=03b Effort=low BatchSize=20"
+resolve_s3 = true
+s3_prefix = "auto-lists"
+capabilities = "CAPABILITY_NAMED_IAM"
+resolve_image_repos = true

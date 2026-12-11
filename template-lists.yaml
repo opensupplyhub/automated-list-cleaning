@@ -1,0 +1,593 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  auto-lists — Cornell list-moderation runtime (OSDEV-3397).
+
+  A SEPARATE stack from slc-app on purpose: each automation domain gets its own
+  stack so that deploying one cannot take down another. Deploy with:
+
+    sam deploy --config-env lists
+
+Parameters:
+  PromptFile:
+    Type: String
+    Description: >
+      Filename under prompts/lists/ for the state machine's functions (rules,
+      rows, aggregate). It must be a judgment-pass prompt such as
+      list_cleaning_03.md: stage 1 refuses to start otherwise. The prompt is
+      versioned config, not code — a revision is a new file plus a change to
+      this parameter, with no code edit.
+  PromptVersion:
+    Type: String
+    Description: >
+      Carried into every emitted record so a decision can be traced back to the
+      exact prompt that produced it. Must match a prompt that passed the
+      OSDEV-3396 evaluation gate before it is used in production.
+  BaselinePromptFile:
+    Type: String
+    Default: list_cleaning_01.md
+    Description: >
+      The full prompt for the two version-01 functions kept for the OSDEV-3396
+      gate (auto-lists-file-pass, auto-lists-rows-baseline). Separate from
+      PromptFile so the gate's baseline and the state machine can be deployed
+      on one stack at once.
+  BaselinePromptVersion:
+    Type: String
+    Default: '01'
+  ModelId:
+    Type: String
+    Default: anthropic.claude-opus-5
+    Description: >
+      Bedrock model id, which carries the `anthropic.` provider prefix — the
+      bare first-party string is not valid here. Opus 5 matches the model
+      Cornell's own run logs record, so our output stays comparable to their
+      measurements rather than introducing a model delta.
+  Effort:
+    Type: String
+    Default: low
+    AllowedValues: [low, medium, high, xhigh, max]
+    Description: >
+      Reasoning effort for the judgment pass. Low is the default with prompt
+      03 (OSDEV-3725): on an 803-row hand-reviewed list it flagged within
+      about 3 points of medium at the same precision, finished in 141 s
+      against 247 s, and cost about a third less. Medium catches about 12
+      more flags in 552 and varies less between runs; pass it for a
+      quality-first run. High is what Cornell ran at; pass it for the
+      OSDEV-3396 gate or any run that must be comparable with theirs. Under
+      prompt 02, low flagged about half of what medium did, so do not pair
+      low with 02 (README-lists.md, "Real lists"). This default applies to a
+      stack created from scratch; an update keeps the stack's previous value
+      unless the deploy names Effort, which samconfig.toml does.
+  BatchSize:
+    Type: String
+    Default: '20'
+    Description: >
+      Rows per batch. Contract §3 fixes the range at 20-40. With every batch
+      in flight at once, wall clock is the slowest batch, and the benchmarks
+      in README-lists.md show 20 halving it against 40 (56 s against 108 s on
+      a 571-row list at effort high).
+  WarmCache:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: >
+      Stage 1 makes one tiny model call that writes the system prompt to the
+      prompt cache before the batches fan out. Without it, batches that start
+      together each pay cache creation (101 of 158 on a 3,176-row list).
+  ResultsRetentionDays:
+    Type: Number
+    Default: 14
+    Description: >
+      How long a run's intermediate files and result stay in the results
+      bucket. The OS Hub side ingests the result within minutes of the
+      execution finishing; the rest of the window is for debugging a run.
+  ResultsReaderPrincipal:
+    Type: CommaDelimitedList
+    Default: ''
+    Description: >
+      Optional IAM principal ARNs, comma-separated (OSDEV-3872: for each OS
+      Hub environment in another account, its app task role, which polls
+      runs, and its EC2 container-instance role, under which the Batch
+      parse job starts them). Each is granted
+      s3:GetObject on results (lists/*) and s3:PutObject on inbox/*, where
+      it uploads the rows of a list too large for the 256 KB execution
+      input, and may assume the auto-lists-caller role, which it uses to
+      start and describe executions since Step Functions cannot grant that
+      across accounts. Empty means no bucket policy and no caller role,
+      which is right while every caller is in this account.
+  RowsConcurrency:
+    Type: Number
+    Default: 200
+    Description: >
+      Reserved concurrency of the rows function, and so the most batches in
+      flight across every list being cleaned at once. It is also the Map's
+      concurrency: the state machine reads it from stage 1's output
+      (MaxConcurrencyPath), so changing this parameter changes both.
+      The benchmark that justifies the design ran 159 batches at once; without
+      a ceiling a 20,000-row list is 1,000 batches and takes the account's
+      whole Lambda capacity, which the SLC and moderation functions share.
+      Reserving also sets this much aside from the account pool permanently.
+  AlarmTopicArn:
+    Type: String
+    Default: ''
+    Description: >
+      Optional SNS topic for the degraded-run alarm. Empty leaves the alarm
+      visible in CloudWatch with no notification.
+
+Conditions:
+  HasResultsReader: !Not [!Equals [!Join ['', !Ref ResultsReaderPrincipal], '']]
+  HasAlarmTopic: !Not [!Equals [!Ref AlarmTopicArn, '']]
+
+Globals:
+  Function:
+    Timeout: 300
+    MemorySize: 1024
+    Architectures:
+      - arm64
+    Environment:
+      Variables:
+        # PROMPT_FILE / PROMPT_VERSION are set per function, not here: the
+        # state machine's functions and the version-01 gate functions run
+        # different prompts on the same stack.
+        MODEL_ID: !Ref ModelId
+        EFFORT: !Ref Effort
+        BATCH_SIZE: !Ref BatchSize
+        RESULTS_BUCKET: !Ref ListsResultsBucket
+        WARM_CACHE: !Ref WarmCache
+        # Inside the shortest function timeout that makes a model call (240 s),
+        # so a hung request ends as a timeout the handler can name, not as a
+        # killed Lambda. The SDK's own default is 600 s.
+        REQUEST_TIMEOUT_SECONDS: '200'
+        # Step Functions owns retries, with backoff and a budget.
+        SDK_MAX_RETRIES: '0'
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Intermediate files and the result of every run. The Step Functions state
+  # payload is capped at 256 KB and a 3,000-row list is twice that, so stage 1
+  # writes here, the Distributed Map reads its items and writes its results
+  # here, and stage 3 writes the aggregated result here and returns a pointer
+  # (`result_s3`), which is the shape the OSDEV-3726 prototype ingests.
+  # ---------------------------------------------------------------------------
+  ListsResultsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub auto-lists-results-${AWS::AccountId}-${AWS::Region}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-runs
+            Status: Enabled
+            ExpirationInDays: !Ref ResultsRetentionDays
+      Tags:
+        - Key: Purpose
+          Value: Cornell-List-Moderation
+        - Key: Project
+          Value: Auto-Lists
+
+  ListsResultsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Condition: HasResultsReader
+    Properties:
+      Bucket: !Ref ListsResultsBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: ReadResults
+            Effect: Allow
+            Principal:
+              AWS: !Ref ResultsReaderPrincipal
+            Action: s3:GetObject
+            Resource: !Sub ${ListsResultsBucket.Arn}/lists/*
+          # The large-list path: the caller uploads the rows here and starts
+          # the execution with {"rows_s3": {"key": "inbox/..."}}. Write-only,
+          # and the only prefix stage 1 will read input from.
+          - Sid: UploadRows
+            Effect: Allow
+            Principal:
+              AWS: !Ref ResultsReaderPrincipal
+            Action: s3:PutObject
+            Resource: !Sub ${ListsResultsBucket.Arn}/inbox/*
+
+  # ---------------------------------------------------------------------------
+  # OSDEV-3872: an OS Hub environment whose task role is in another account
+  # cannot be granted states:StartExecution across accounts, so it assumes
+  # this role for its Step Functions and S3 calls (LIST_CLEANING_ROLE_ARN on
+  # the OS Hub side). Trusts the principals in ResultsReaderPrincipal. The
+  # name is fixed so the OS Hub side can be configured before this stack is
+  # redeployed; it needs CAPABILITY_NAMED_IAM (samconfig.toml).
+  # ---------------------------------------------------------------------------
+  ListsCallerRole:
+    Type: AWS::IAM::Role
+    Condition: HasResultsReader
+    Properties:
+      RoleName: auto-lists-caller
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !Ref ResultsReaderPrincipal
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: StartAndReadListsCleaning
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: states:StartExecution
+                Resource: !Ref ListsCleaningStateMachine
+              - Effect: Allow
+                Action: states:DescribeExecution
+                Resource: !Sub arn:aws:states:${AWS::Region}:${AWS::AccountId}:execution:auto-lists-cleaning:*
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub ${ListsResultsBucket.Arn}/lists/*
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub ${ListsResultsBucket.Arn}/inbox/*
+      Tags:
+        - Key: Purpose
+          Value: Cornell-List-Moderation
+        - Key: Project
+          Value: Auto-Lists
+
+  # ---------------------------------------------------------------------------
+  # A run in which half or more of the batches never came back still ends
+  # SUCCEEDED, because the contributor is better served by the rules-only
+  # report than by nothing. That makes a model outage invisible from Step
+  # Functions, so the aggregate step publishes DegradedRuns and this watches it.
+  # ---------------------------------------------------------------------------
+  ListsDegradedRunAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: auto-lists-degraded-runs
+      AlarmDescription: >
+        A list-cleaning run completed with half or more of its model batches
+        failed (Bedrock unavailable, throttled, or answering outside the
+        contract). Contributors are getting rules-only reports. See the
+        aggregate.batch_failed and rows.failed events in the function logs.
+      Namespace: AutoLists
+      MetricName: DegradedRuns
+      Dimensions:
+        - Name: StateMachine
+          Value: auto-lists-cleaning
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlarmTopic, [!Ref AlarmTopicArn], !Ref 'AWS::NoValue']
+
+  # ---------------------------------------------------------------------------
+  # Stage 1 of the split pipeline (OSDEV-3724): the deterministic rules over
+  # the whole list, the Map items to S3, the prompt cache warmed. Under a
+  # second for 3,000 rows plus one small model call.
+  # ---------------------------------------------------------------------------
+  ListsRulesFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: auto-lists-rules
+      PackageType: Image
+      ImageConfig:
+        Command: ["app_lists_rules.lambda_handler"]
+      Timeout: 120
+      MemorySize: 1024
+      Environment:
+        Variables:
+          PROMPT_FILE: !Ref PromptFile
+          PROMPT_VERSION: !Ref PromptVersion
+          # Reported in this stage's output and read by the Map as its
+          # concurrency, so the Map and the rows function's reservation are
+          # one number.
+          ROWS_CONCURRENCY: !Ref RowsConcurrency
+      Policies:
+        # Get and put only, on the prefixes it uses; retention is the bucket's
+        # lifecycle rule, so nothing here needs delete.
+        - Statement:
+            - Effect: Allow
+              Action: s3:GetObject
+              Resource: !Sub ${ListsResultsBucket.Arn}/inbox/*
+            - Effect: Allow
+              Action: s3:PutObject
+              Resource: !Sub ${ListsResultsBucket.Arn}/lists/*
+        - Statement:
+            - Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+                - bedrock:InvokeModelWithResponseStream
+              Resource:
+                - !Sub arn:aws:bedrock:${AWS::Region}::foundation-model/${ModelId}
+                - !Sub arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/*
+            # The client is AnthropicBedrockMantle: the request goes to the
+            # bedrock-mantle endpoint, whose IAM action is CreateInference on
+            # the account's default project, not bedrock:InvokeModel. Without
+            # it every batch is a 403 and the run completes rules-only
+            # (found on the first deployed run, 2026-11-16).
+            - Effect: Allow
+              Action: bedrock-mantle:CreateInference
+              Resource: !Sub arn:aws:bedrock-mantle:${AWS::Region}:${AWS::AccountId}:project/default
+      Tags:
+        Purpose: Cornell-List-Moderation
+        Project: Auto-Lists
+    Metadata:
+      Dockerfile: Dockerfile.lists
+      DockerContext: .
+      DockerTag: latest
+
+  # ---------------------------------------------------------------------------
+  # Stage 3: merge the rules records with the model's, derive status, mark the
+  # rows whose batch failed, write the result.
+  # ---------------------------------------------------------------------------
+  ListsAggregateFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: auto-lists-aggregate
+      PackageType: Image
+      ImageConfig:
+        Command: ["app_lists_aggregate.lambda_handler"]
+      Timeout: 120
+      MemorySize: 1024
+      Environment:
+        Variables:
+          PROMPT_FILE: !Ref PromptFile
+          PROMPT_VERSION: !Ref PromptVersion
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+                - s3:PutObject
+              Resource: !Sub ${ListsResultsBucket.Arn}/lists/*
+      Tags:
+        Purpose: Cornell-List-Moderation
+        Project: Auto-Lists
+    Metadata:
+      Dockerfile: Dockerfile.lists
+      DockerContext: .
+      DockerTag: latest
+
+  # ---------------------------------------------------------------------------
+  # The orchestration: Rules -> Batches (Distributed Map over the rows
+  # function, every batch at once, failures tolerated) -> Aggregate.
+  # Started by the OS Hub application (OSDEV-3726 `StepFunctionsRunner`) with
+  # {list_id, rows}; it polls DescribeExecution and reads `result_s3`.
+  # ---------------------------------------------------------------------------
+  ListsCleaningStateMachine:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Name: auto-lists-cleaning
+      Type: STANDARD
+      DefinitionUri: statemachine/lists_cleaning.asl.json
+      DefinitionSubstitutions:
+        RulesFunctionArn: !GetAtt ListsRulesFunction.Arn
+        RowsFunctionArn: !GetAtt ListsRowsFunction.Arn
+        AggregateFunctionArn: !GetAtt ListsAggregateFunction.Arn
+        ResultsBucket: !Ref ListsResultsBucket
+      Policies:
+        - LambdaInvokePolicy:
+            FunctionName: !Ref ListsRulesFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref ListsRowsFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref ListsAggregateFunction
+        - Statement:
+            # The Map reads its items and writes its results under lists/.
+            # The multipart actions are what ResultWriter needs for a large
+            # result set; nothing needs delete.
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+                - s3:PutObject
+                - s3:ListMultipartUploadParts
+                - s3:AbortMultipartUpload
+              Resource: !Sub ${ListsResultsBucket.Arn}/lists/*
+        - Statement:
+            # A Distributed Map starts one child execution per item under
+            # this same state machine, so the role must be allowed to start
+            # and watch its own executions.
+            - Effect: Allow
+              Action:
+                - states:StartExecution
+              Resource:
+                - !Sub arn:aws:states:${AWS::Region}:${AWS::AccountId}:stateMachine:auto-lists-cleaning
+                - !Sub arn:aws:states:${AWS::Region}:${AWS::AccountId}:stateMachine:auto-lists-cleaning/*
+            - Effect: Allow
+              Action:
+                - states:DescribeExecution
+                - states:StopExecution
+              Resource:
+                - !Sub arn:aws:states:${AWS::Region}:${AWS::AccountId}:execution:auto-lists-cleaning*
+      Tags:
+        Purpose: Cornell-List-Moderation
+        Project: Auto-Lists
+
+  # ---------------------------------------------------------------------------
+  # The version-01 file pass (contract §3 stage 1): one model call over
+  # name/address/country for a whole list. Not part of the state machine —
+  # the rules layer does this work in code — but kept callable for the
+  # OSDEV-3396 gate, which compares 01 against the split.
+  # ---------------------------------------------------------------------------
+  ListsFilePassFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: auto-lists-file-pass
+      PackageType: Image
+      ImageConfig:
+        Command: ["app_lists_file_pass.lambda_handler"]
+      Timeout: 300
+      MemorySize: 1024
+      Environment:
+        Variables:
+          PROMPT_FILE: !Ref BaselinePromptFile
+          PROMPT_VERSION: !Ref BaselinePromptVersion
+      Policies:
+        # OSDEV-3397 AC1. NOT AdministratorAccess: eleven functions in the
+        # claims template and five in slc-app carry it, and OSDEV-3384 exists to
+        # remove them. This stack ships scoped from its first commit so it never
+        # joins that remediation backlog. The only thing these functions do is
+        # call one model, so that is the only permission granted.
+        - Statement:
+            - Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+                - bedrock:InvokeModelWithResponseStream
+              Resource:
+                - !Sub arn:aws:bedrock:${AWS::Region}::foundation-model/${ModelId}
+                - !Sub arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/*
+            # The client is AnthropicBedrockMantle: the request goes to the
+            # bedrock-mantle endpoint, whose IAM action is CreateInference on
+            # the account's default project, not bedrock:InvokeModel. Without
+            # it every batch is a 403 and the run completes rules-only
+            # (found on the first deployed run, 2026-11-16).
+            - Effect: Allow
+              Action: bedrock-mantle:CreateInference
+              Resource: !Sub arn:aws:bedrock-mantle:${AWS::Region}:${AWS::AccountId}:project/default
+      Tags:
+        Purpose: Cornell-List-Moderation
+        Project: Auto-Lists
+    Metadata:
+      Dockerfile: Dockerfile.lists
+      DockerContext: .
+      DockerTag: latest
+
+  # ---------------------------------------------------------------------------
+  # Stage 2: one batch of rows, given that batch's file-pass findings. Invoked
+  # once per batch by the Distributed Map, which is what keeps any single
+  # invocation bounded however large the list is. The batch carries each
+  # row's `rules` object and the reply is validated model-only. The handler
+  # refuses a batch whose contract is not the one its prompt is written for.
+  # ---------------------------------------------------------------------------
+  ListsRowsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: auto-lists-rows
+      PackageType: Image
+      ImageConfig:
+        Command: ["app_lists_rows.lambda_handler"]
+      # The slowest batch of 20 measured 56 s at effort high; 40 was 108 s.
+      # Twice the latter fits here with the request timeout (200 s) inside
+      # it, and a child execution that does run out is retried, then
+      # tolerated by the Map.
+      Timeout: 240
+      # The ceiling on batches in flight, across all lists at once. The Map
+      # reads the same number from stage 1's output.
+      ReservedConcurrentExecutions: !Ref RowsConcurrency
+      MemorySize: 1024
+      Environment:
+        Variables:
+          PROMPT_FILE: !Ref PromptFile
+          PROMPT_VERSION: !Ref PromptVersion
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+                - bedrock:InvokeModelWithResponseStream
+              Resource:
+                - !Sub arn:aws:bedrock:${AWS::Region}::foundation-model/${ModelId}
+                - !Sub arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/*
+            # The client is AnthropicBedrockMantle: the request goes to the
+            # bedrock-mantle endpoint, whose IAM action is CreateInference on
+            # the account's default project, not bedrock:InvokeModel. Without
+            # it every batch is a 403 and the run completes rules-only
+            # (found on the first deployed run, 2026-11-16).
+            - Effect: Allow
+              Action: bedrock-mantle:CreateInference
+              Resource: !Sub arn:aws:bedrock-mantle:${AWS::Region}:${AWS::AccountId}:project/default
+      Tags:
+        Purpose: Cornell-List-Moderation
+        Project: Auto-Lists
+    Metadata:
+      Dockerfile: Dockerfile.lists
+      DockerContext: .
+      DockerTag: latest
+
+  # ---------------------------------------------------------------------------
+  # The version-01 rows function, for the OSDEV-3396 gate: the same handler
+  # with the full prompt, taking raw rows and returning a status per row. Not
+  # in the state machine, no reserved concurrency. With auto-lists-file-pass
+  # it is the baseline the split is compared against, on the same stack.
+  # ---------------------------------------------------------------------------
+  ListsRowsBaselineFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: auto-lists-rows-baseline
+      PackageType: Image
+      ImageConfig:
+        Command: ["app_lists_rows.lambda_handler"]
+      Timeout: 300
+      MemorySize: 1024
+      Environment:
+        Variables:
+          PROMPT_FILE: !Ref BaselinePromptFile
+          PROMPT_VERSION: !Ref BaselinePromptVersion
+          # The baseline runs are comparisons with Cornell's, which ran at high.
+          EFFORT: high
+          REQUEST_TIMEOUT_SECONDS: '280'
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+                - bedrock:InvokeModelWithResponseStream
+              Resource:
+                - !Sub arn:aws:bedrock:${AWS::Region}::foundation-model/${ModelId}
+                - !Sub arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/*
+            # The client is AnthropicBedrockMantle: the request goes to the
+            # bedrock-mantle endpoint, whose IAM action is CreateInference on
+            # the account's default project, not bedrock:InvokeModel. Without
+            # it every batch is a 403 and the run completes rules-only
+            # (found on the first deployed run, 2026-11-16).
+            - Effect: Allow
+              Action: bedrock-mantle:CreateInference
+              Resource: !Sub arn:aws:bedrock-mantle:${AWS::Region}:${AWS::AccountId}:project/default
+      Tags:
+        Purpose: Cornell-List-Moderation
+        Project: Auto-Lists
+    Metadata:
+      Dockerfile: Dockerfile.lists
+      DockerContext: .
+      DockerTag: latest
+
+Outputs:
+  StateMachineArn:
+    Description: >
+      What the OS Hub application starts (LIST_CLEANING_STATE_MACHINE_ARN in
+      the OSDEV-3726 prototype).
+    Value: !Ref ListsCleaningStateMachine
+  ResultsBucketName:
+    Description: >
+      Where results land; its owner is LIST_CLEANING_RESULTS_BUCKET_OWNER on
+      the OS Hub side.
+    Value: !Ref ListsResultsBucket
+  CallerRoleArn:
+    Condition: HasResultsReader
+    Description: >
+      The role an OS Hub environment in another account assumes to start
+      and read runs (LIST_CLEANING_ROLE_ARN there).
+    Value: !GetAtt ListsCallerRole.Arn
+  RulesFunctionArn:
+    Description: Stage 1 of the split pipeline
+    Value: !GetAtt ListsRulesFunction.Arn
+  RowsFunctionArn:
+    Description: Stage 2, invoked once per batch by the Distributed Map
+    Value: !GetAtt ListsRowsFunction.Arn
+  AggregateFunctionArn:
+    Description: Stage 3
+    Value: !GetAtt ListsAggregateFunction.Arn
+  RowsBaselineFunctionArn:
+    Description: The version-01 rows function, kept for the OSDEV-3396 gate
+    Value: !GetAtt ListsRowsBaselineFunction.Arn
+  FilePassFunctionArn:
+    Description: The version-01 file pass, kept for the OSDEV-3396 gate
+    Value: !GetAtt ListsFilePassFunction.Arn

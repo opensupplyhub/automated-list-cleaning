@@ -1,0 +1,13 @@
+# Runtime dependencies for the list-moderation stack (auto-lists-*).
+#
+# Kept minimal and pinned on purpose. The repo's root requirements.txt is an
+# unpinned pip-freeze of a dev environment; inheriting it would put Jupyter and
+# plotting libraries into a Lambda image and make the build non-reproducible.
+
+# Mantle client — the Messages-API Bedrock endpoint. Pulls boto3 transitively
+# for SigV4, so boto3 is not listed separately.
+anthropic[bedrock]==1.11.0
+
+# Deterministic rules layer (OSDEV-3724). Pure data / pure Python, no network.
+ftfy==6.3.1          # mojibake repair for the `encoding` correction
+pycountry==26.2.16   # ISO 3166 names and codes for `country_code`

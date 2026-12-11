@@ -1,0 +1,32 @@
+# Image for the list-moderation stack (auto-lists-*), OSDEV-3397.
+#
+# Deliberately NOT the repo's shared `Dockerfile`. That one does `COPY *.py`,
+# which would bake every domain's code into this image and silently re-couple
+# stacks that are meant to stay independent. Here the COPY list is explicit: if
+# this image grows a dependency on another domain, it has to be added on
+# purpose.
+#
+# It also avoids `COPY .env`. That file is untracked and absent from a fresh
+# clone, so the shared Dockerfile cannot be built without an undocumented local
+# step. This stack takes its configuration from the SAM template instead.
+
+FROM public.ecr.aws/lambda/python:3.13-arm64
+
+RUN pip install --upgrade pip
+
+# Own requirements file. The repo's root `requirements.txt` is an unpinned
+# `pip freeze` of a development environment (it carries Jupyter, matplotlib and
+# debugpy), none of which belongs in a Lambda image.
+COPY requirements-lists.txt ${LAMBDA_TASK_ROOT}/
+RUN pip install --no-cache-dir -r ${LAMBDA_TASK_ROOT}/requirements-lists.txt
+
+COPY lists/ ${LAMBDA_TASK_ROOT}/lists/
+COPY app_lists_file_pass.py ${LAMBDA_TASK_ROOT}/
+COPY app_lists_rules.py ${LAMBDA_TASK_ROOT}/
+COPY app_lists_rows.py ${LAMBDA_TASK_ROOT}/
+COPY app_lists_aggregate.py ${LAMBDA_TASK_ROOT}/
+COPY prompts/lists/ ${LAMBDA_TASK_ROOT}/prompts/lists/
+
+# Overridden per function by ImageConfig.Command in the template; this default
+# is only what you get running the image directly.
+CMD ["app_lists_file_pass.lambda_handler"]

@@ -1,0 +1,146 @@
+{
+  "Comment": "OSDEV-3724 list cleaning: rules over the whole list, then every batch of rows through the model at once, then one merged result. Input: {list_id, rows: [...]} or {list_id, rows_s3: {bucket, key}}. Output: {result_s3: {bucket, key}, ...}.",
+  "StartAt": "Rules",
+  "States": {
+    "Rules": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${RulesFunctionArn}",
+        "Payload": {
+          "input.$": "$",
+          "execution.$": "$$.Execution.Name"
+        }
+      },
+      "OutputPath": "$.Payload",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Next": "AnyBatches"
+    },
+    "AnyBatches": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.batch_count",
+          "NumericGreaterThan": 0,
+          "Next": "Batches"
+        }
+      ],
+      "Default": "Aggregate"
+    },
+    "Batches": {
+      "Type": "Map",
+      "Comment": "Distributed, not inline: an inline Map caps concurrency at 40, which would make a 3,000-row list take four minutes instead of one. Concurrency comes from stage 1's output, which reports the rows function's reserved concurrency (RowsConcurrency in the template), so the two are one number. A batch that fails after its retries is tolerated so the list still gets its rules-only records for those rows; the aggregate step reports the run as degraded when half or more fail.",
+      "ItemReader": {
+        "Resource": "arn:aws:states:::s3:getObject",
+        "ReaderConfig": {
+          "InputType": "JSON"
+        },
+        "Parameters": {
+          "Bucket.$": "$.batches_s3.bucket",
+          "Key.$": "$.batches_s3.key"
+        }
+      },
+      "ItemProcessor": {
+        "ProcessorConfig": {
+          "Mode": "DISTRIBUTED",
+          "ExecutionType": "STANDARD"
+        },
+        "StartAt": "Rows",
+        "States": {
+          "Rows": {
+            "Type": "Task",
+            "Resource": "arn:aws:states:::lambda:invoke",
+            "Parameters": {
+              "FunctionName": "${RowsFunctionArn}",
+              "Payload.$": "$"
+            },
+            "OutputPath": "$.Payload",
+            "Retry": [
+              {
+                "Comment": "Lambda itself throttled, failed, or was killed at its timeout (Sandbox.Timedout, Lambda.Unknown). With reserved concurrency, throttling is how a second list waits its turn.",
+                "ErrorEquals": [
+                  "Lambda.TooManyRequestsException",
+                  "Lambda.ServiceException",
+                  "Lambda.AWSLambdaException",
+                  "Lambda.SdkClientException",
+                  "Lambda.Unknown",
+                  "Sandbox.Timedout"
+                ],
+                "IntervalSeconds": 2,
+                "MaxAttempts": 6,
+                "BackoffRate": 2,
+                "JitterStrategy": "FULL"
+              },
+              {
+                "Comment": "Bedrock throttled, timed out or returned a server error (raised by the handler as ModelUnavailable).",
+                "ErrorEquals": [
+                  "ModelUnavailable"
+                ],
+                "IntervalSeconds": 3,
+                "MaxAttempts": 3,
+                "BackoffRate": 2,
+                "JitterStrategy": "FULL"
+              },
+              {
+                "Comment": "The model answered outside the contract. It is not deterministic, so one more attempt; anything else (a config error, a bug) is deliberately absent and fails at once rather than re-running at full model cost.",
+                "ErrorEquals": [
+                  "ContractViolation"
+                ],
+                "IntervalSeconds": 1,
+                "MaxAttempts": 1,
+                "BackoffRate": 1
+              }
+            ],
+            "End": true
+          }
+        }
+      },
+      "ToleratedFailurePercentage": 100,
+      "ResultWriter": {
+        "Resource": "arn:aws:states:::s3:putObject",
+        "Parameters": {
+          "Bucket": "${ResultsBucket}",
+          "Prefix.$": "States.Format('lists/{}/{}/map', $.list_id, $.execution)"
+        }
+      },
+      "ResultPath": "$.map",
+      "Next": "Aggregate",
+      "MaxConcurrencyPath": "$.rows_concurrency"
+    },
+    "Aggregate": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${AggregateFunctionArn}",
+        "Payload.$": "$"
+      },
+      "OutputPath": "$.Payload",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "End": true
+    }
+  }
+}
